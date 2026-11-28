@@ -108,6 +108,14 @@ unsafe impl Sync for SdkPath {}
 /// Where `D3D12Core.dll` is, relative to the executable.
 #[unsafe(no_mangle)]
 pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
+
+/// The fork's main calls this when the Agility SDK is compiled in.
+/// `D3D12Core.dll` is loaded by D3D12 from `D3D12\` beside the executable;
+/// there is nothing further to verify here.
+#[allow(dead_code)]
+pub fn check_runtime() -> std::io::Result<()> {
+    Ok(())
+}
 '@
 
 $BuildTemplate = @'
@@ -329,36 +337,68 @@ Write-Step "SDK version: $SdkVersion"
 # ---------------------------------------------------------------- state
 $main = Get-Content -LiteralPath $mainPath -Raw
 $hasMod = $main -match '(?m)^\s*mod\s+agility\s*;'
-$hasAgility = (Test-Path -LiteralPath $agilityPath) -and
-    ((Get-Content -LiteralPath $agilityPath -Raw) -match 'D3D12SDKVersion')
-$hasBuild = (Test-Path -LiteralPath $buildPath) -and
-    ((Get-Content -LiteralPath $buildPath -Raw) -match 'victory-agility-patch')
+$agilityText = if (Test-Path -LiteralPath $agilityPath) {
+    Get-Content -LiteralPath $agilityPath -Raw
+} else {
+    ''
+}
+$mainCallsCheck = $main -match 'check_runtime'
+$hasAgility = ($agilityText -match 'D3D12SDKVersion') -and
+    (-not $mainCallsCheck -or $agilityText -match 'fn\s+check_runtime')
+$buildText = if (Test-Path -LiteralPath $buildPath) {
+    Get-Content -LiteralPath $buildPath -Raw
+} else {
+    ''
+}
+# Some forks ship their own Agility build script: it exports the two
+# symbols only when VICTORY_AGILITY_SDK=1 is set at build time. Treat that
+# as patched, and have -Build set the variable, instead of overwriting it.
+$nativeBuild = $buildText -match 'VICTORY_AGILITY_SDK|D3D12SDKVersion|D3D12SDKPath|/EXPORT:D3D12SDK'
+$hasBuild = ($buildText -match 'victory-agility-patch') -or $nativeBuild
 $patched = $hasMod -and $hasAgility -and $hasBuild
 
 if ($Check) {
     Write-Host 'Check:'
-    Write-Step "src/agility.rs: $(if ($hasAgility) { 'patched' } else { 'missing' })"
-    Write-Step "build.rs: $(if ($hasBuild) { 'patched' } else { 'missing or foreign' })"
+    Write-Step "src/agility.rs: $(if ($hasAgility) { 'patched' } else { 'missing or without check_runtime' })"
+    $buildLabel = if (-not $hasBuild) {
+        'missing or foreign'
+    } elseif ($nativeBuild -and $buildText -notmatch 'victory-agility-patch') {
+        'fork-native (VICTORY_AGILITY_SDK=1)'
+    } else {
+        'patched'
+    }
+    Write-Step "build.rs: $buildLabel"
     Write-Step "main.rs mod agility: $(if ($hasMod) { 'yes' } else { 'no' })"
-    $rootDll = Join-Path $repoPath 'D3D12Core.dll'
-    Write-Step "D3D12Core.dll at repo root: $(if (Test-Path -LiteralPath $rootDll) { 'yes' } else { 'no' })"
+    Write-Step "D3D12Core.dll: $(if ($dllPath) { $dllPath } else { 'not found' })"
     $exe = Join-Path $repoPath "target\$Profile\victory.exe"
+    $dllBeside = Join-Path $repoPath "target\$Profile\D3D12\D3D12Core.dll"
     Write-Step "built exe: $(if (Test-Path -LiteralPath $exe) { $exe } else { 'not built' })"
+    Write-Step "D3D12\D3D12Core.dll beside exe: $(if (Test-Path -LiteralPath $dllBeside) { 'yes' } else { 'no' })"
+    $exportsOk = $true
     if (Test-Path -LiteralPath $exe) {
+        # With the exports but no DLL beside the executable, device creation
+        # fails with D3D12_ERROR_INVALID_REDIST.
+        $exportsOk = Test-Path -LiteralPath $dllBeside
         $dumpbin = Get-Dumpbin
         if ($dumpbin) {
             $exports = & $dumpbin /exports $exe 2>&1 | Select-String 'D3D12SDK'
             if ($exports) {
                 $exports | ForEach-Object { Write-Ok $_.Line.Trim() }
             } else {
-                Write-Warn 'the executable has no D3D12SDK exports (built without the DLL beside it?)'
+                Write-Warn 'the executable has no D3D12SDK exports (built without the DLL beside it or without VICTORY_AGILITY_SDK=1)'
+                $exportsOk = $false
             }
         } else {
             Write-Warn 'dumpbin not found; cannot check the exports here.'
+            $exportsOk = $false
         }
     }
-    if ($patched) { Write-Ok 'patched' } else { Write-Warn 'not fully patched' }
-    exit 0
+    if ($patched -and $exportsOk) {
+        Write-Ok 'patched'
+        exit 0
+    }
+    Write-Warn 'not fully patched'
+    exit 1
 }
 
 if ($main -match '#!\[forbid\(unsafe_code\)\]') {
@@ -432,8 +472,22 @@ if ($Build -and -not $DryRun) {
         } else {
             $cargoArgs = @('build', '--profile', 'fast') + $locked + @('-p', 'victory')
         }
+        if ($nativeBuild -and $buildText -notmatch 'victory-agility-patch') {
+            $env:VICTORY_AGILITY_SDK = '1'
+            Write-Step 'VICTORY_AGILITY_SDK=1 (fork-native build.rs)'
+        } else {
+            Remove-Item Env:VICTORY_AGILITY_SDK -ErrorAction SilentlyContinue
+        }
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+        # The native build script only exports the symbols; it does not copy
+        # the runtime. Keep D3D12Core.dll beside the built exe either way.
+        if ($dllPath -and -not $NoDllCopy) {
+            $targetD3 = Join-Path $repoPath "target\$Profile\D3D12"
+            New-Item -ItemType Directory -Force -Path $targetD3 | Out-Null
+            Copy-Item -LiteralPath $dllPath -Destination (Join-Path $targetD3 'D3D12Core.dll') -Force
+            Write-Step "D3D12Core.dll: copied to $targetD3"
+        }
     } finally {
         Pop-Location
     }

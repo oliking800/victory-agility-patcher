@@ -61,6 +61,15 @@ The patch is the same one used in the working 8 GB NVIDIA Scarlett forks
 (`victory-agility-patch`). The build script and the exports are small; the
 tool has no dependencies beyond PowerShell.
 
+### Forks with their own Agility build script
+
+Some forks (for example `SmokinDoinkV1`) already ship a native `build.rs` that
+exports the two symbols only when `VICTORY_AGILITY_SDK=1` is set at build
+time, and their `main.rs` calls `agility::check_runtime()`. The patcher
+recognizes that build script instead of replacing it, writes an `agility.rs`
+with the `check_runtime` hook, and sets `VICTORY_AGILITY_SDK=1` for `-Build`.
+`-Check` reports it as `fork-native (VICTORY_AGILITY_SDK=1)`.
+
 ## Verify
 
 ```powershell
@@ -76,7 +85,8 @@ D3D12SDKVersion = D3D12SDKVersion
 
 It also checks that `target\<profile>\D3D12\D3D12Core.dll` exists beside the
 executable. `dumpbin` from the MSVC tools is used for the export check when it
-can be found.
+can be found. `-Check` exits nonzero if the built exe lacks the exports or the
+DLL is not beside it.
 
 ## License
 
