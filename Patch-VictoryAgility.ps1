@@ -342,9 +342,14 @@ $agilityText = if (Test-Path -LiteralPath $agilityPath) {
 } else {
     ''
 }
+# Some forks already define both exports in main.rs and link them from their
+# own build.rs. Adding agility.rs and `mod agility` on top defines them twice.
+$nativeStatics = ($main -match 'static\s+D3D12SDKVersion') -and
+    ($main -match 'static\s+D3D12SDKPath')
 $mainCallsCheck = $main -match 'check_runtime'
-$hasAgility = ($agilityText -match 'D3D12SDKVersion') -and
-    (-not $mainCallsCheck -or $agilityText -match 'fn\s+check_runtime')
+$hasAgility = $nativeStatics -or (($agilityText -match 'D3D12SDKVersion') -and
+    (-not $mainCallsCheck -or $agilityText -match 'fn\s+check_runtime'))
+$hasMod = $nativeStatics -or $hasMod
 $buildText = if (Test-Path -LiteralPath $buildPath) {
     Get-Content -LiteralPath $buildPath -Raw
 } else {
@@ -359,16 +364,16 @@ $patched = $hasMod -and $hasAgility -and $hasBuild
 
 if ($Check) {
     Write-Host 'Check:'
-    Write-Step "src/agility.rs: $(if ($hasAgility) { 'patched' } else { 'missing or without check_runtime' })"
+    Write-Step "src/agility.rs: $(if ($nativeStatics) { 'native in main.rs' } elseif ($hasAgility) { 'patched' } else { 'missing or without check_runtime' })"
     $buildLabel = if (-not $hasBuild) {
         'missing or foreign'
     } elseif ($nativeBuild -and $buildText -notmatch 'victory-agility-patch') {
-        'fork-native (VICTORY_AGILITY_SDK=1)'
+        if ($buildText -match 'VICTORY_AGILITY_SDK') { 'fork-native (VICTORY_AGILITY_SDK=1)' } else { 'fork-native' }
     } else {
         'patched'
     }
     Write-Step "build.rs: $buildLabel"
-    Write-Step "main.rs mod agility: $(if ($hasMod) { 'yes' } else { 'no' })"
+    Write-Step "main.rs: $(if ($nativeStatics) { 'native D3D12SDK statics' } elseif ($hasMod) { 'mod agility' } else { 'no mod agility' })"
     Write-Step "D3D12Core.dll: $(if ($dllPath) { $dllPath } else { 'not found' })"
     $exe = Join-Path $repoPath "target\$Profile\victory.exe"
     $dllBeside = Join-Path $repoPath "target\$Profile\D3D12\D3D12Core.dll"
@@ -472,7 +477,7 @@ if ($Build -and -not $DryRun) {
         } else {
             $cargoArgs = @('build', '--profile', 'fast') + $locked + @('-p', 'victory')
         }
-        if ($nativeBuild -and $buildText -notmatch 'victory-agility-patch') {
+        if ($nativeBuild -and $buildText -match 'VICTORY_AGILITY_SDK') {
             $env:VICTORY_AGILITY_SDK = '1'
             Write-Step 'VICTORY_AGILITY_SDK=1 (fork-native build.rs)'
         } else {

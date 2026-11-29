@@ -70,6 +70,11 @@ recognizes that build script instead of replacing it, writes an `agility.rs`
 with the `check_runtime` hook, and sets `VICTORY_AGILITY_SDK=1` for `-Build`.
 `-Check` reports it as `fork-native (VICTORY_AGILITY_SDK=1)`.
 
+Other forks (for example `VIctory-NVIDIA`) define both statics directly in
+`main.rs` and export them from their own `build.rs`. The patcher detects those
+statics and adds nothing — no `agility.rs`, no `mod agility` — so the symbols
+are not defined twice. `-Check` reports `native in main.rs`.
+
 ## Verify
 
 ```powershell
